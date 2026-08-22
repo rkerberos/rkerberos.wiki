@@ -80,7 +80,11 @@ krb5.close
 
 ### Secure Authentication (authenticate!)
 
-The `authenticate!` method acquires credentials **and** verifies them against the KDC, protecting against KDC-forging attacks. This is the recommended method for login flows.
+The `authenticate!` method acquires credentials **and** verifies them using a
+local service key, protecting against KDC-forging attacks. This is the
+recommended method for login flows. Verification fails closed: if a suitable
+key cannot be obtained from the default keytab, the method raises instead of
+falling back to unverified authentication.
 
 ```ruby
 krb5 = Kerberos::Krb5.new
@@ -136,8 +140,14 @@ cc = Kerberos::Krb5::CredentialsCache.new
 krb5.verify_init_creds(keytab: keytab, ccache: cc)
 puts cc.primary_principal  # => "user@EXAMPLE.COM"
 
+keytab.close
+cc.close
 krb5.close
 ```
+
+A supplied credentials cache is initialized when necessary and receives the
+initial credential plus any credentials fetched during verification. Passing a
+closed keytab or credentials cache raises `Kerberos::Krb5::Exception`.
 
 ### Changing a Password
 
@@ -183,7 +193,7 @@ krb5.close
 ### Version
 
 ```ruby
-puts Kerberos::Krb5::VERSION  # => "0.3.0"
+puts Kerberos::Krb5::VERSION  # => "0.3.1"
 ```
 
 ---
@@ -240,16 +250,37 @@ princ  = Kerberos::Krb5::Principal.new(name: 'user@EXAMPLE.COM', context: ctx)
 config = Kerberos::Kadm5::Config.new(context: ctx)
 kadm5  = Kerberos::Kadm5.new(principal: 'admin/admin', password: 'admin_pass', context: ctx)
 
-# When sharing a context, the Context object owns the underlying krb5_context.
-# The objects that borrow it will NOT free the context when they are closed
-# or garbage collected — only closing the Context itself will release it.
-# Make sure the Context outlives all objects that reference it.
+# Config copies its values during construction and immediately releases its
+# context lease. The other wrappers retain a lease until they are closed.
+
+# A normal close is rejected while dependent wrappers remain open.
+begin
+  ctx.close
+rescue Kerberos::Krb5::Exception => e
+  puts e.message  # => "context is in use by 5 dependent wrappers"
+end
 
 krb5.close
 cc.close
 keytab.close
+princ.close
 kadm5.close
 ctx.close
+```
+
+Use `force: true` only when intentionally invalidating the Context before all
+of its dependents have closed:
+
+```ruby
+ctx = Kerberos::Krb5::Context.new
+krb5 = Kerberos::Krb5.new(context: ctx)
+
+ctx.close(force: true)
+
+# The Context rejects direct operations and new borrowers. Existing dependent
+# wrappers can finish their work; native cleanup is deferred until they close.
+krb5.default_realm
+krb5.close
 ```
 
 ---
@@ -394,6 +425,10 @@ Kerberos::Krb5::Keytab.foreach('FILE:/etc/app.keytab') do |entry|
   puts entry.principal
 end
 ```
+
+Both `Keytab#each` and `Keytab.foreach` distinguish normal end-of-keytab from
+an iteration failure. A malformed or unreadable keytab raises
+`Kerberos::Krb5::Exception` rather than silently returning a partial result.
 
 ### Looking Up a Specific Entry
 
@@ -553,6 +588,9 @@ kadm5.close
 ```
 
 ### Connecting with a Keytab
+
+Keytab authentication requires an explicit `principal:`; rkerberos does not
+guess an administrative identity from the first keytab entry.
 
 ```ruby
 # Using the default keytab (/etc/krb5.keytab)
@@ -867,9 +905,13 @@ Kerberos::Kadm5.new(principal: 'admin/admin', password: 'admin_pass') do |kadm5|
   policy = kadm5.get_policy('standard')
   policy.min_length = 10
   policy.min_classes = 3
+  policy.history_num = 5
   kadm5.modify_policy(policy)
 end
 ```
+
+`modify_policy` applies values assigned through the `Policy` writers, including
+`min_life`, `max_life`, `min_length`, `min_classes`, and `history_num`.
 
 ### Listing Policies
 
@@ -999,6 +1041,9 @@ rescue Kerberos::Krb5::Keytab::Exception => e
   puts "Keytab error: #{e.message}"
 end
 ```
+
+Operations requiring a native handle also raise after their wrapper has been
+closed or destroyed. Calling `close` itself more than once remains safe.
 
 ### Exception Hierarchy
 
